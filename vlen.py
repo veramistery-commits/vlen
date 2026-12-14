@@ -17,6 +17,7 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -113,6 +114,153 @@ def measure(path):
         "acodec": audio.get("codec_name") if audio else None,
         "faststart": faststart(path),
     }
+
+
+# ------------------------------------------------------------------ technical qa
+# The cheap gate: everything here is ffmpeg/ffprobe, local, zero tokens.
+# If a clip is broken, black, frozen, silent or the wrong shape, no model needs
+# to look at it. Only a clip that survives this deserves a paid look.
+
+def _scan(path, black_min=0.5, black_pix=0.10, freeze_noise=0.003, freeze_min=1.5):
+    """Run blackdetect + freezedetect and return the parsed events."""
+    vf = "blackdetect=d=%s:pix_th=%s,freezedetect=n=%s:d=%s" % (
+        black_min, black_pix, freeze_noise, freeze_min)
+    out = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-nostats", "-i", path, "-an", "-vf", vf, "-f", "null", "-"],
+        capture_output=True, text=True)
+    log = out.stderr or ""
+    blacks, freezes = [], []
+    # ffmpeg prints all the keys of one segment on a single line, in this order:
+    #   black_start:0 black_end:3.96 black_duration:3.96
+    #   freeze_start: 0 freeze_duration: 4 ... freeze_end: 4
+    # Parse per line, per segment, instead of carrying a dict across keys.
+    for line in log.splitlines():
+        if "black_start" in line:
+            seg = {}
+            for key in ("black_start", "black_end", "black_duration"):
+                hit = re.search(r"%s:\s*([0-9.]+)" % key, line)
+                if hit:
+                    seg[key.replace("black_", "")] = float(hit.group(1))
+            if seg:
+                blacks.append(seg)
+        elif "freeze_start" in line:
+            seg = {}
+            for key in ("freeze_start", "freeze_end", "freeze_duration"):
+                hit = re.search(r"%s:\s*([0-9.]+)" % key, line)
+                if hit:
+                    seg[key.replace("freeze_", "")] = float(hit.group(1))
+            if seg:
+                freezes.append(seg)
+        elif "freeze_duration" in line and freezes and "duration" not in freezes[-1]:
+            hit = re.search(r"freeze_duration:\s*([0-9.]+)", line)
+            if hit:
+                freezes[-1]["duration"] = float(hit.group(1))
+    return blacks, freezes, log
+
+
+def _audio_level(path):
+    out = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-nostats", "-i", path, "-vn", "-af", "volumedetect", "-f", "null", "-"],
+        capture_output=True, text=True)
+    log = out.stderr or ""
+    mean = re.search(r"mean_volume:\s*(-?[0-9.]+) dB", log)
+    peak = re.search(r"max_volume:\s*(-?[0-9.]+) dB", log)
+    vals = {}
+    if mean:
+        vals["mean_db"] = float(mean.group(1))
+    if peak:
+        vals["max_db"] = float(peak.group(1))
+    return vals or None
+
+
+def _contact_sheet(path, container, out_path, cols=3, rows=2, cell_w=360):
+    """Evenly spaced frames in one image, each stamped with its timestamp."""
+    font = None
+    for cand in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                 "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"):
+        if os.path.exists(cand):
+            font = cand
+            break
+    n = cols * rows
+    rate = max(n / container, 0.01) if container > 0 else 1.0
+    chain = "fps=%s,scale=%d:-2" % (rate, cell_w)
+    if font:
+        chain += (",drawtext=fontfile=%s:text='%%{pts\\:hms}':x=6:y=6:fontsize=18:"
+                  "fontcolor=white:box=1:boxcolor=black@0.55:boxborderw=4" % font)
+    chain += ",tile=%dx%d" % (cols, rows)
+    out = subprocess.run(
+        ["ffmpeg", "-y", "-hide_banner", "-nostats", "-i", path,
+         "-vf", chain, "-frames:v", "1", out_path],
+        capture_output=True, text=True)
+    return out_path if out.returncode == 0 and os.path.exists(out_path) else None
+
+
+def cmd_qa(args):
+    path = args.path
+    problems = []
+    if not os.path.exists(path):
+        print("MISSING  %s" % path)
+        return 2
+    size = os.path.getsize(path)
+    m = measure(path)
+    container = m["container"]
+    if size < args.min_bytes:
+        problems.append("file is %d bytes, under the %d floor" % (size, args.min_bytes))
+    if container <= 0:
+        problems.append("container duration reads as 0")
+    blacks, freezes, _ = _scan(path, args.black_min, args.black_pix, args.freeze_noise, args.freeze_min)
+    for b in blacks:
+        if b.get("duration", 0) >= args.black_min:
+            problems.append("black for %.2fs at %.2fs" % (b.get("duration", 0), b.get("start", 0)))
+    for fz in freezes:
+        # a clip still frozen at the last frame never gets a freeze_end line,
+        # so the freeze lasts until the end of the file
+        dur = fz.get("duration")
+        if dur is None:
+            dur = max(container - fz.get("start", 0.0), 0.0)
+        if dur >= args.freeze_min:
+            problems.append("frozen for %.2fs from %.2fs" % (dur, fz.get("start", 0.0)))
+    audio = None
+    if m["acodec"]:
+        audio = _audio_level(path)
+        if audio and audio.get("max_db") is not None and audio["max_db"] <= -50:
+            problems.append("audio track is silent (peak %.1f dB)" % audio["max_db"])
+    elif args.require_audio:
+        problems.append("no audio stream")
+    if m["pix_fmt"] not in (None, "yuv420p", "yuvj420p"):
+        problems.append("pix_fmt is %s (players want yuv420p)" % m["pix_fmt"])
+    if args.vertical and m["width"] and m["height"] and m["width"] >= m["height"]:
+        problems.append("not vertical (%dx%d)" % (m["width"], m["height"]))
+    if m["faststart"] is False:
+        problems.append("moov is after mdat (no faststart)")
+
+    sheet = None
+    if not args.no_sheet:
+        sheet = _contact_sheet(path, container, args.sheet)
+        if sheet is None:
+            problems.append("could not build the contact sheet")
+
+    report = {
+        "path": path, "ok": not problems, "problems": problems,
+        "size_bytes": size, "duration": round(container, 6),
+        "frames": m["frames"], "fps": round(m["fps"], 3),
+        "width": m["width"], "height": m["height"], "pix_fmt": m["pix_fmt"],
+        "vcodec": m["vcodec"], "acodec": m["acodec"], "faststart": m["faststart"],
+        "black_segments": blacks, "frozen_segments": freezes, "audio": audio,
+        "contact_sheet": sheet,
+    }
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        verdict = "PASS" if report["ok"] else "FAIL"
+        print("%s  %s  %.3fs  %dx%d  %s  %s" % (
+            verdict, os.path.basename(path), container, m["width"] or 0, m["height"] or 0,
+            m["vcodec"] or "?", m["acodec"] or "no audio"))
+        for p in problems:
+            print("  - %s" % p)
+        if sheet:
+            print("  contact sheet: %s" % sheet)
+    return 0 if report["ok"] else 1
 
 
 # ------------------------------------------------------------------- the model
@@ -451,6 +599,20 @@ def main(argv=None):
     p.add_argument("--rule", choices=RULES, default="exact")
     p.add_argument("--platforms", default="instagram,youtube,tiktok,facebook")
     p.set_defaults(func=cmd_plan)
+
+    q = sub.add_parser("qa", help="local gate: broken, black, frozen, silent, wrong shape")
+    q.add_argument("path")
+    q.add_argument("--min-bytes", dest="min_bytes", type=int, default=20000)
+    q.add_argument("--vertical", action="store_true", help="fail if the frame is landscape or square")
+    q.add_argument("--require-audio", dest="require_audio", action="store_true")
+    q.add_argument("--black-min", dest="black_min", type=float, default=0.5)
+    q.add_argument("--black-pix", dest="black_pix", type=float, default=0.10)
+    q.add_argument("--freeze-noise", dest="freeze_noise", type=float, default=0.003)
+    q.add_argument("--freeze-min", dest="freeze_min", type=float, default=1.5)
+    q.add_argument("--sheet", default=None, help="where to write the contact sheet (jpg)")
+    q.add_argument("--no-sheet", dest="no_sheet", action="store_true")
+    q.add_argument("--json", action="store_true")
+    q.set_defaults(func=cmd_qa)
 
     s = sub.add_parser("platforms", help="show the models and the evidence behind them")
     s.set_defaults(func=cmd_platforms)
