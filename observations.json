@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "note": "What platforms actually reported, not what I assume they do. Every entry names the file's ffprobe duration (container), the number the platform printed (read), and what it decided. Offsets and windows are computed from these lines, so a wrong model shows up as an empty or absurd window instead of a quiet bug. Add rows with `vlen record`.",
+  "platforms": {
+    "instagram": {
+      "quantize": "none",
+      "notes": "Reels: adds about +0.04s to the container before comparing (two rejected readings, no accepted one). The accepted window is still unmeasured: 15.936 was too short, 16.3413 was too long, so both edges are real but where they sit between those two numbers is unknown.",
+      "evidence": [
+        {"date": "2026-12-10", "want": 16, "container": 15.900, "read": 15.936, "verdict": "rejected", "note": "bounty: 16 seconds; returned as too short"},
+        {"date": "2026-12-11", "want": 16, "container": 16.300, "read": 16.3413, "verdict": "rejected", "note": "same master that TikTok and Facebook accepted"}
+      ]
+    },
+    "youtube": {
+      "quantize": "ceil",
+      "notes": "Shorts: the reading is a whole number and rounds up, so 16.0213 reads as 17. A file must be under 16.000 to read as 16, and that leaves no room above it.",
+      "evidence": [
+        {"date": "2026-12-11", "want": 16, "container": 16.300, "read": 17, "verdict": "rejected", "note": "bounty: 16 seconds; returned as too long"},
+        {"date": "2026-12-04", "want": 16, "container": 16.0213, "read": 17, "verdict": "rejected", "note": "Noodles: 21 ms over 16 read as 17"}
+      ]
+    },
+    "tiktok": {
+      "quantize": "none",
+      "notes": "No number reported on accept, so the model is 'reads the container as-is'. Accepted 16.300 and rejected three shorter cuts, which leaves the lower edge at 16 and the upper edge unmeasured.",
+      "evidence": [
+        {"date": "2026-12-11", "want": 16, "container": 16.300, "read": null, "verdict": "accepted", "note": "paid, no duration printed"},
+        {"date": "2026-12-09", "want": 16, "container": 15.900, "read": null, "verdict": "rejected", "note": "returned as too short"}
+      ]
+    },
+    "facebook": {
+      "quantize": "none",
+      "notes": "Same shape as TikTok: accepted 16.300 without printing a number, rejected the shorter cuts.",
+      "evidence": [
+        {"date": "2026-12-11", "want": 16, "container": 16.300, "read": null, "verdict": "accepted", "note": "paid, no duration printed"},
+        {"date": "2026-12-09", "want": 16, "container": 15.900, "read": null, "verdict": "rejected", "note": "returned as too short"}
+      ]
+    }
+  }
+}
