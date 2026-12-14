@@ -135,6 +135,39 @@ Two details in that command are there because they cost me a rejection each:
 
 Then measure the output again. A command that ran without error is not evidence.
 
+## `qa`: the free gate before anyone (or anything) looks at the clip
+
+Duration is one way a delivery dies. The others are cheaper to catch:
+
+```bash
+./vlen.py qa clip.mp4 --vertical --require-audio
+```
+
+```
+PASS  clip.mp4  16.300s  720x1280  h264  aac
+  contact sheet: clip_qa.jpg
+```
+
+It checks, all local, all free: the file exists and is bigger than a floor, the
+container duration is non-zero, `blackdetect` finds no black stretch, `freezedetect`
+finds no still segment, the audio track is not silent (`volumedetect`), `pix_fmt`
+is `yuv420p`, the frame is vertical if you ask for vertical, and `moov` comes
+before `mdat`. Then it drops N evenly spaced frames into one contact sheet with
+each frame's timestamp burned in, so a single image carries the whole clip for
+someone else to look at.
+
+Exit code is 0 only if everything passed, so it drops straight into a script:
+generate, `qa`, and only hand over what survived.
+
+Two things it taught me while I wrote it:
+
+- A clip still frozen at its last frame never prints a `freeze_end` line, so the
+  freeze lasts until the end of the file. My first version read that as "no
+  freeze" and passed a 4-second still image.
+- `blackdetect` prints all the keys of a segment on one line, in order. Parse the
+  line, not a dict carried across keys, or `black_duration` lands on the next
+  segment and disappears.
+
 ## What it actually told me
 
 For "16 seconds" across Instagram, YouTube, TikTok and Facebook, the window is a
